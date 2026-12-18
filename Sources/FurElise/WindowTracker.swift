@@ -10,11 +10,9 @@ struct WinInfo: Equatable {
 enum WindowTracker {
     /// Обычные окна на текущем Space, от переднего к заднему.
     /// Читаются только границы окон: разрешение на запись экрана не нужно.
-    static func fetch() -> [WinInfo] {
+    static func fetch(primaryHeight: CGFloat) -> [WinInfo] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                    kCGNullWindowID) as? [[String: Any]],
-              let primary = NSScreen.screens.first else { return [] }
-        let primaryH = primary.frame.height
+                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
         let myPid = Int(getpid())
         var result: [WinInfo] = []
         for d in list {
@@ -25,7 +23,7 @@ enum WindowTracker {
                   let bd = d[kCGWindowBounds as String] as? NSDictionary,
                   let b = CGRect(dictionaryRepresentation: bd as CFDictionary),
                   b.width >= 60, b.height >= 30 else { continue }
-            let cocoa = CGRect(x: b.minX, y: primaryH - b.maxY, width: b.width, height: b.height)
+            let cocoa = CGRect(x: b.minX, y: primaryHeight - b.maxY, width: b.width, height: b.height)
             result.append(WinInfo(id: num, frame: cocoa))
         }
         return result

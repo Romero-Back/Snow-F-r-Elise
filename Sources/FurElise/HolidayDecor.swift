@@ -4,6 +4,9 @@ import SpriteKit
 final class HolidayDecor {
     let node = SKNode()
     private let placements = SKNode()
+    private let behindWindows: Bool
+    private var hitOrder: [UUID] = []
+    private var positions: [UUID: CGPoint] = [:]
     private var sprites: [UUID: SKSpriteNode] = [:]
     private var houses: [(PlacedDecor, CGRect)] = []
     private var gifts: [CGRect] = []
@@ -16,7 +19,8 @@ final class HolidayDecor {
     private var nextHeart: TimeInterval = 0
 
 
-    init() {
+    init(behindWindows: Bool = false) {
+        self.behindWindows = behindWindows
         node.zPosition = 1.75
         node.addChild(placements)
     }
@@ -35,7 +39,7 @@ final class HolidayDecor {
         if renderedRevision != store.revision || layoutDirty {
             renderedRevision = store.revision
             layoutDirty = false
-            sync(screen: screen, wins: wins, items: store.items)
+            sync(screen: screen, wins: wins, items: store.items.filter { $0.isBehindWindows == behindWindows })
         }
         if t >= nextHeart, let gift = gifts.randomElement() {
             nextHeart = t + Double.random(in: 3...7)
@@ -58,6 +62,8 @@ final class HolidayDecor {
             sprites.removeValue(forKey: id)?.removeFromParent()
             appearances.removeValue(forKey: id)
         }
+        hitOrder.removeAll(keepingCapacity: true)
+        positions.removeAll(keepingCapacity: true)
         hearths.removeAll(keepingCapacity: true)
         trees.removeAll(keepingCapacity: true)
         houses.removeAll(keepingCapacity: true)
@@ -67,15 +73,13 @@ final class HolidayDecor {
                 sprites[item.id]?.isHidden = true
                 continue
             }
-            let scale = item.displayScale
-            let region = item.kind.isGarland
-                ? CGRect(x: min(point.x, point.x + item.vector.x), y: min(point.y, point.y + item.vector.y),
-                         width: abs(item.vector.x) + 1, height: abs(item.vector.y) + 1).insetBy(dx: -72 * scale, dy: -72 * scale)
-                : CGRect(x: point.x - 110 * scale, y: point.y - 110 * scale, width: 220 * scale, height: 220 * scale)
-            guard screen.intersects(region) else {
+            guard screen.intersects(item.renderRegion(at: point)) else {
                 sprites[item.id]?.isHidden = true
                 continue
             }
+            let scale = item.displayScale
+            hitOrder.append(item.id)
+            positions[item.id] = point
             let sprite: SKSpriteNode
             if let existing = sprites[item.id], appearances[item.id] == item.appearance {
                 sprite = existing
@@ -93,6 +97,8 @@ final class HolidayDecor {
                 placements.addChild(sprite)
             }
             sprite.isHidden = false
+            // Match the hit-test order even when SpriteKit batches siblings.
+            sprite.zPosition = CGFloat(hitOrder.count) * 0.001
             sprite.position = CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
             if item.kind.isGarland {
                 let vector = item.vector
@@ -149,6 +155,18 @@ final class HolidayDecor {
         }
     }
 
+    func decoration(at point: CGPoint, screen: CGRect) -> (id: UUID, origin: CGPoint, frame: CGRect)? {
+        let local = CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
+        for id in hitOrder.reversed() {
+            guard let sprite = sprites[id], let origin = positions[id] else { continue }
+            let bounds = sprite.calculateAccumulatedFrame()
+            if bounds.contains(local) {
+                return (id, origin, bounds.offsetBy(dx: screen.minX, dy: screen.minY))
+            }
+        }
+        return nil
+    }
+
     func nudgeTree(at point: CGPoint, fromRight: Bool) -> Bool {
         guard let tree = trees.first(where: { $0.contains(point) && $0.action(forKey: "sway") == nil }) else { return false }
         let angle: CGFloat = fromRight ? -0.04 : 0.04
@@ -166,15 +184,16 @@ final class HolidayDecor {
                              .removeFromParent()]))
     }
 
-    func click(at point: CGPoint, screen: CGRect) {
+    @discardableResult
+    func click(at point: CGPoint, screen: CGRect) -> Bool {
         let local = CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
         if let (house, _) = houses.last(where: { $0.1.contains(local) }) {
             DecorStore.shared.togglePartner(of: house)
-            return
+            return true
         }
-        guard let gift = gifts.last(where: { $0.contains(local) }) else { return }
+        guard let gift = gifts.last(where: { $0.contains(local) }) else { return false }
         emitHeart(from: gift)
-        guard Settings.shared.giftUnlocked else { return }
+        guard Settings.shared.giftUnlocked else { return true }
         node.childNode(withName: "compliment")?.removeFromParent()
         let message = symbol(GiftCompliments.next(), at: .zero, size: 16, in: node)
         message.zPosition = 21
@@ -190,5 +209,6 @@ final class HolidayDecor {
         plate.zPosition = -1
         message.addChild(plate)
         message.run(.sequence([.wait(forDuration: 3), .fadeOut(withDuration: 0.5), .removeFromParent()]))
+        return true
     }
 }

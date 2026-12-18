@@ -5,8 +5,7 @@ import SwiftUI
 import Combine
 import Sparkle
 
-/// SKView, которая рендерит в разрешении 1x даже на Retina: пикселей в 4 раза меньше.
-/// Снег мягкий, поэтому на вид разницы почти нет, а GPU и композитору заметно легче.
+/// SpriteKit view with a configurable rendering scale for the transparent overlays.
 final class LowResSKView: SKView {
     var renderScale: CGFloat = 1 { didSet { applyScale() } }
 
@@ -37,10 +36,14 @@ final class Overlay {
     let view: LowResSKView
     let scene: SnowScene
     let displayUUID: String?
+    let visibleFrame: CGRect
+    private(set) var background: DesktopDecor?
+    private var backgroundRevision = -1
 
     init(screen: NSScreen) {
         let frame = screen.frame
         displayUUID = SpaceTracker.uuid(of: screen)
+        visibleFrame = screen.visibleFrame
         window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -53,20 +56,19 @@ final class Overlay {
         view = LowResSKView(frame: NSRect(origin: .zero, size: frame.size))
         view.allowsTransparency = true
         view.ignoresSiblingOrder = true
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 60
         window.contentView = view
         window.setFrame(frame, display: false)
 
         scene = SnowScene(screenFrame: frame, menuBarInset: max(0, frame.maxY - screen.visibleFrame.maxY))
         view.presentScene(scene)
-        view.renderScale = 1.5
-        window.orderFrontRegardless()
+        view.renderScale = min(1.25, screen.backingScaleFactor)
         syncPaused()
     }
 
     /// Экран сейчас показывает полноэкранное приложение: окно снега спрятано, сцена на паузе,
     /// накопленный снег ждёт возврата на обычный рабочий стол.
-    private(set) var away = false
+    private(set) var away = true
 
     func setAway(_ value: Bool) {
         guard value != away else { return }
@@ -76,10 +78,33 @@ final class Overlay {
     }
 
     func syncPaused() {
-        view.isPaused = Settings.shared.paused || away
+        let paused = Settings.shared.paused || away
+        if view.isPaused && !paused { scene.resetFrameClock() }
+        view.isPaused = paused
+        background?.setVisible(!paused)
+    }
+
+    func updateBackground() {
+        let store = DecorStore.shared
+        guard backgroundRevision != store.revision else { return }
+        backgroundRevision = store.revision
+        let frame = scene.screenFrame
+        if store.items.contains(where: { item in
+            guard item.isBehindWindows, let point = item.position(in: []) else { return false }
+            return frame.intersects(item.renderRegion(at: point))
+        }) {
+            if background == nil {
+                background = DesktopDecor(frame: frame)
+                syncPaused()
+            }
+        } else {
+            background?.close()
+            background = nil
+        }
     }
 
     func close() {
+        background?.close()
         view.presentScene(nil)
         window.orderOut(nil)
     }
@@ -89,10 +114,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private lazy var decorStudio = DecorStudio()
     private var overlays: [Overlay] = []
-    private var giftClickMonitor: Any?
+    private var decorClickMonitor: Any?
+    private lazy var desktopDrag: DesktopDecorDrag = {
+        let drag = DesktopDecorDrag()
+        drag.targetAt = { [weak self] point in self?.dragTarget(at: point) }
+        drag.didMove = { [weak self] in self?.decorStudio.updateAfterDesktopMove() }
+        return drag
+    }()
+    private weak var dragPollingOverlay: Overlay?
     private var timer: Timer?
+    private let windowQueue = DispatchQueue(label: "app.snowfall.FurElise.windows", qos: .userInitiated)
+    private var samplingWindows = false
+    private var windowGeneration = 0
     private var tick = 0
+    private var needsFullscreenSnapshot = true
+    private var fullscreenDisplays: Set<String> = []
+    private var dockPID: pid_t?
     private var dockFrame: CGRect?
+    private var latestWindows: [WinInfo] = []
 
     private let popover = NSPopover()
     private let panelState = PanelState()
@@ -111,7 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         observeSettings()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(pollWindows),
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activeSpaceChanged),
                                                           name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         // Автоматизация (скрипты, Shortcuts): distributed notifications app.snowfall.FurElise.<действие>.
         let dnc = DistributedNotificationCenter.default()
@@ -147,12 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Создать окна снега и запустить опрос окон.
     private func start() {
         buildOverlays()
-        giftClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self, !Settings.shared.paused else { return }
+        decorClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            guard let self, !Settings.shared.paused, !event.modifierFlags.contains(.control) else { return }
             let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
-            for overlay in self.overlays where !overlay.away && overlay.scene.screenFrame.contains(point) {
-                overlay.scene.holidayDecor.click(at: point, screen: overlay.scene.screenFrame)
-            }
+            guard let overlay = self.overlay(at: point) else { return }
+            let screen = overlay.scene.screenFrame
+            let foreground = overlay.scene.holidayDecor
+            if foreground.click(at: point, screen: screen) { return }
+            guard foreground.decoration(at: point, screen: screen) == nil,
+                  self.isDesktopExposed(at: point, on: overlay) else { return }
+            overlay.background?.renderer.click(at: point, screen: screen)
         }
         timer?.invalidate()
         timer = Timer.scheduledTimer(timeInterval: 0.1, target: self, selector: #selector(pollWindows),
@@ -161,7 +204,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     /// Полное выключение: окна и сцены уничтожаются, таймер останавливается — ни CPU, ни GPU.
     private func stop() {
-        if let monitor = giftClickMonitor { NSEvent.removeMonitor(monitor); giftClickMonitor = nil }
+        if let monitor = decorClickMonitor { NSEvent.removeMonitor(monitor); decorClickMonitor = nil }
+        desktopDrag.stop()
+        windowGeneration += 1
+        latestWindows = []
+        dockFrame = nil
+        tick = 0
         decorStudio.updateHandles(windows: [], visibleScreens: [])
         timer?.invalidate()
         timer = nil
@@ -170,6 +218,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func buildOverlays() {
+        desktopDrag.stop()
+        windowGeneration += 1
+        latestWindows = []
+        dockFrame = nil
+        tick = 0
+        needsFullscreenSnapshot = true
         overlays.forEach { $0.close() }
         overlays = NSScreen.screens.map { Overlay(screen: $0) }
         for o in overlays {
@@ -178,41 +232,118 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 if s.musicOnSnowman, s.sounds { MusicBox.shared.play() }
             }
         }
+        connectDragPolling()
         pollWindows()
+    }
+
+    private func connectDragPolling() {
+        let active = overlays.first { !$0.away }
+        guard dragPollingOverlay !== active else { return }
+        dragPollingOverlay?.scene.onFrame = nil
+        dragPollingOverlay = active
+        if let active {
+            active.scene.onFrame = { [weak self] in self?.desktopDrag.update() }
+        } else {
+            desktopDrag.stop()
+        }
+    }
+
+    private func overlay(at point: CGPoint) -> Overlay? {
+        overlays.first { !$0.away && $0.scene.screenFrame.contains(point) }
+    }
+
+    private func isDesktopExposed(at point: CGPoint, on overlay: Overlay) -> Bool {
+        overlay.visibleFrame.contains(point) && !latestWindows.contains { $0.frame.contains(point) }
+    }
+
+    private func dragTarget(at point: CGPoint) -> DesktopDecorDrag.Target? {
+        guard !Settings.shared.paused, !popover.isShown, !decorStudio.containsWindow(at: point),
+              let overlay = overlay(at: point), overlay.visibleFrame.contains(point) else { return nil }
+        let screen = overlay.scene.screenFrame
+        let hit = overlay.scene.holidayDecor.decoration(at: point, screen: screen) ??
+            (isDesktopExposed(at: point, on: overlay) ? overlay.background?.renderer.decoration(at: point, screen: screen) : nil)
+        guard let hit else { return nil }
+        return DesktopDecorDrag.Target(id: hit.id, origin: hit.origin,
+                                       frame: hit.frame.intersection(overlay.visibleFrame))
     }
 
     @objc private func screensChanged() {
         if Settings.shared.enabled { buildOverlays() }
     }
 
+    @objc private func activeSpaceChanged() {
+        windowGeneration += 1
+        needsFullscreenSnapshot = true
+        desktopDrag.stop()
+        pollWindows()
+    }
+
     @objc private func pollWindows() {
-        guard Settings.shared.enabled else { return }
-        let fullscreen = SpaceTracker.fullscreenDisplays()
-        for o in overlays {
-            o.setAway(fullscreen.contains("Main") || o.displayUUID.map(fullscreen.contains) == true)
+        guard Settings.shared.enabled, !samplingWindows else { return }
+        let screens = NSScreen.screens.map(\.frame)
+        guard let primary = screens.first else { return }
+        let generation = windowGeneration
+        let sampleFullscreen = needsFullscreenSnapshot || tick.isMultiple(of: 10)
+        let previousFullscreen = fullscreenDisplays
+        let displayIDs = overlays.map(\.displayUUID)
+        let sampleDock = tick.isMultiple(of: 3)
+        if tick.isMultiple(of: 50) {
+            dockPID = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
         }
-        guard !Settings.shared.paused, overlays.contains(where: { !$0.away }) else {
+        let currentDockPID = dockPID
+        let paused = Settings.shared.paused
+        tick += 1
+        needsFullscreenSnapshot = false
+        samplingWindows = true
+        windowQueue.async { [weak self] in
+            let fullscreen = sampleFullscreen ? SpaceTracker.fullscreenDisplays() : previousFullscreen
+            let desktopVisible = !fullscreen.contains("Main") && displayIDs.contains { $0.map(fullscreen.contains) != true }
+            let trackWindows = !paused && desktopVisible
+            let wins = trackWindows ? WindowTracker.fetch(primaryHeight: primary.height) : []
+            let dock = sampleDock && trackWindows ? DockTracker.snapshot(screens: screens, pid: currentDockPID) : nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.samplingWindows = false
+                guard Settings.shared.enabled else { return }
+                guard generation == self.windowGeneration, paused == Settings.shared.paused else {
+                    self.pollWindows()
+                    return
+                }
+                if let dock {
+                    self.dockFrame = dock.frame
+                    DockTracker.publish(dock.status)
+                }
+                self.fullscreenDisplays = fullscreen
+                self.applyWindows(wins, fullscreen: fullscreen, paused: paused)
+            }
+        }
+    }
+
+    private func applyWindows(_ sampled: [WinInfo], fullscreen: Set<String>, paused: Bool) {
+        for overlay in overlays {
+            overlay.setAway(fullscreen.contains("Main") || overlay.displayUUID.map(fullscreen.contains) == true)
+        }
+        connectDragPolling()
+        guard !paused, overlays.contains(where: { !$0.away }) else {
+            latestWindows = []
             decorStudio.updateHandles(windows: [], visibleScreens: [])
             return
         }
-        var wins = WindowTracker.fetch()
 
-        // Границы Dock меняются редко, а запрос через Accessibility дороже — раз в 0.3 с.
-        if tick % 3 == 0 { dockFrame = DockTracker.frame() }
-        tick += 1
-        if let d = dockFrame, let screen = NSScreen.screens.first(where: { $0.frame.intersects(d) }) {
-            // Dock выше всех окон. Тянем его рамку до низа экрана, чтобы снег «на земле» не лез на иконки.
-            // Рамка из Accessibility включает прозрачный отступ ~6 pt над самой панелью Dock.
-            let dockTopInset: CGFloat = 6
-            let ext = CGRect(x: d.minX, y: screen.frame.minY, width: d.width,
-                             height: d.maxY - dockTopInset - screen.frame.minY)
-            wins.insert(WinInfo(id: -2, frame: ext), at: 0)
+        var wins = sampled
+        if let dock = dockFrame, let display = overlays.first(where: { $0.scene.screenFrame.intersects(dock) }) {
+            // Include the area below the Dock while trimming its transparent top margin.
+            let bottom = display.scene.screenFrame.minY
+            let frame = CGRect(x: dock.minX, y: bottom, width: dock.width, height: dock.maxY - 6 - bottom)
+            wins.insert(WinInfo(id: -2, frame: frame), at: 0)
         }
-
-        decorStudio.updateHandles(windows: wins, visibleScreens: overlays.filter { !$0.away }.map { $0.scene.screenFrame })
-        // Пока экран в полноэкранном режиме, окна обычного рабочего стола не видны —
-        // сцену не обновляем, иначе весь снег с них осыпался бы.
-        for o in overlays where !o.away { o.scene.updateWindows(wins) }
+        latestWindows = wins
+        let visible = overlays.filter { !$0.away }
+        decorStudio.updateHandles(windows: wins, visibleScreens: visible.map { $0.scene.screenFrame })
+        for overlay in visible {
+            overlay.scene.updateWindows(wins)
+            overlay.updateBackground()
+        }
     }
 
     // MARK: - Строка меню и панель
@@ -314,9 +445,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.updateIcon()
             }
         }.store(in: &subs)
-        s.$paused.dropFirst().removeDuplicates().sink { [weak self] _ in
+        s.$paused.dropFirst().removeDuplicates().sink { [weak self] paused in
             DispatchQueue.main.async {
+                if paused { self?.desktopDrag.stop() }
                 self?.overlays.forEach { $0.syncPaused() }
+                self?.pollWindows()
                 self?.updateIcon()
             }
         }.store(in: &subs)

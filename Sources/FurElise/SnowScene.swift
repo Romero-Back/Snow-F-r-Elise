@@ -10,6 +10,7 @@ final class SnowScene: SKScene {
     private var ledges: [Int: Ledge] = [:]
     private var particles: [Particle] = []
     private var pool: [SKSpriteNode] = []
+    private var survivingParticles: [Particle] = []
     private var balls: [Snowball] = []
     private var heldBall: Snowball?
     private var tractor: Tractor?
@@ -34,6 +35,8 @@ final class SnowScene: SKScene {
     private var splats: [Splat] = []
     private let splatLayer = SKNode()
     private var lastWins: [WinInfo] = []
+    private var icicleSettings: (Bool, IcicleWhere, IcicleSize)?
+    var onFrame: (() -> Void)?
     private var emberTime: TimeInterval = 0
     private var crackleTime: TimeInterval = 0
     private var frost: Frost?
@@ -52,7 +55,8 @@ final class SnowScene: SKScene {
     private var lastMouse: CGPoint?
     private var mouseVel = CGVector.zero
     private var cursorNearSnow = false
-    private var busyUntil: TimeInterval = 0
+    private var frameRateCheckedAt: TimeInterval = 0
+    private var constrainedPower = false
     private let maxParticles = 3000
     private let maxBalls = 30
 
@@ -144,7 +148,12 @@ final class SnowScene: SKScene {
 
     func updateWindows(_ wins: [WinInfo]) {
         let windowsChanged = lastWins != wins
-        syncIcicles(wins)
+        let settings = Settings.shared
+        let newIcicleSettings = (settings.icicles, settings.icicleWhere, settings.icicleSize)
+        if windowsChanged || icicleSettings.map({ $0 != newIcicleSettings }) != false {
+            syncIcicles(wins)
+            icicleSettings = newIcicleSettings
+        }
         syncSplats(wins)
         guard windowsChanged else { return }
         holidayDecor.layoutDirty = true
@@ -195,6 +204,7 @@ final class SnowScene: SKScene {
     override func update(_ currentTime: TimeInterval) {
         let dt = CGFloat(lastTime == 0 ? 1.0 / 60 : min(1.0 / 20, max(0.001, currentTime - lastTime)))
         lastTime = currentTime
+        adaptFrameRate(currentTime)
         spawn(dt)
         handleCursor(dt)
         stepParticles(dt)
@@ -213,7 +223,7 @@ final class SnowScene: SKScene {
                            speed: hypot(mouseVel.dx, mouseVel.dy))
         stepCountdown(currentTime)
         refreshLedges(currentTime)
-        adaptFrameRate(currentTime)
+        onFrame?()
     }
 
     private func stepWorkshop(_ dt: CGFloat, _ now: TimeInterval) {
@@ -245,28 +255,23 @@ final class SnowScene: SKScene {
         }
     }
 
-    /// Пока снег просто падает, хватает 30 fps (полноэкранный прозрачный слой дорого композитить).
-    /// Когда снег трогают, катают снежки или он осыпается, — 60 fps для плавности.
+    func resetFrameClock() {
+        lastTime = 0
+        frameRateCheckedAt = 0
+    }
+
     private func adaptFrameRate(_ t: TimeInterval) {
-        let active = cursorNearSnow || heldBall != nil || tractor != nil || sedan != nil || sleigh != nil
-            || fireworks.isActive || countdownEnd != nil
-            || balls.contains { $0.state == .falling || $0.state == .thrown }
-            || birds.contains { $0.state != .sitting }
-            || particles.contains { $0.ballistic && $0.volume > 0 }
-        if active { busyUntil = t + 0.8 }
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let fps = (t < busyUntil && !lowPower) ? 60 : 30
-        if let v = view, v.preferredFramesPerSecond != fps { v.preferredFramesPerSecond = fps }
+        guard frameRateCheckedAt == 0 || t - frameRateCheckedAt >= 1 else { return }
+        frameRateCheckedAt = t
+        let power = ProcessInfo.processInfo
+        constrainedPower = power.isLowPowerModeEnabled || power.thermalState == .serious || power.thermalState == .critical
+        let fps = constrainedPower ? 30 : 60
+        if let view, view.preferredFramesPerSecond != fps { view.preferredFramesPerSecond = fps }
     }
 
     private func currentRate() -> CGFloat {
         guard let intensity = Settings.shared.effectiveIntensity else { return 0 }
-        var rate = intensity.rate * size.width / 1000
-        let pi = ProcessInfo.processInfo
-        if pi.isLowPowerModeEnabled || pi.thermalState == .serious || pi.thermalState == .critical {
-            rate *= 0.4
-        }
-        return rate
+        return intensity.rate * size.width / 1000 * (constrainedPower ? 0.4 : 1)
     }
 
     private func spawn(_ dt: CGFloat) {
@@ -327,8 +332,8 @@ final class SnowScene: SKScene {
 
     private func stepParticles(_ dt: CGFloat) {
         let wind = CGFloat(Settings.shared.effectiveWind) * 40
-        var alive: [Particle] = []
-        alive.reserveCapacity(particles.count)
+        survivingParticles.removeAll(keepingCapacity: true)
+        survivingParticles.reserveCapacity(particles.count)
         for p in particles {
             let oldY = p.pos.y
             if p.ballistic {
@@ -364,10 +369,11 @@ final class SnowScene: SKScene {
                 pool.append(p.node)
             } else {
                 p.node.position = p.pos
-                alive.append(p)
+                survivingParticles.append(p)
             }
         }
-        particles = alive
+        swap(&particles, &survivingParticles)
+        survivingParticles.removeAll(keepingCapacity: true)
     }
 
     private func landing(x: CGFloat, from y0: CGFloat, to y1: CGFloat) -> (Ledge, Int)? {

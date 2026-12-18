@@ -23,33 +23,30 @@ enum DockTracker {
         }
     }
 
-    /// Рамка панели Dock в глобальных координатах Cocoa. nil — нет доступа,
-    /// Dock сбоку (на вертикальный снег не ляжет) или спрятан.
-    static func frame() -> CGRect? {
-        let (st, f) = query()
-        if st != status {
-            status = st
-            NSLog("Für Elise: Dock — \(st)")
-        }
-        return f
-    }
-
-    private static func query() -> (Status, CGRect?) {
+    /// Sample on the window-tracking queue. Publish the result on the main thread.
+    static func snapshot(screens: [CGRect], pid: pid_t?) -> (status: Status, frame: CGRect?) {
         guard AXIsProcessTrusted() else { return (.noAccess, nil) }
-        guard let f = rawFrame() else { return (.notFound, nil) }
-        guard let primary = NSScreen.screens.first,
-              f.maxY > primary.frame.minY + 5 || NSScreen.screens.contains(where: { $0.frame.intersects(f) })
-        else { return (.hidden, nil) }
+        guard let pid, let primary = screens.first, let f = rawFrame(pid: pid, primaryHeight: primary.height) else {
+            return (.notFound, nil)
+        }
+        guard f.maxY > primary.minY + 5 || screens.contains(where: { $0.intersects(f) }) else {
+            return (.hidden, nil)
+        }
         return (.ok(f), f)
     }
 
-    private static func rawFrame() -> CGRect? {
-        guard AXIsProcessTrusted(),
-              let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
-              let primary = NSScreen.screens.first else { return nil }
-        if dock.processIdentifier != cachedPid || cachedApp == nil {
-            cachedPid = dock.processIdentifier
-            cachedApp = AXUIElementCreateApplication(cachedPid)
+    static func publish(_ value: Status) {
+        if status != value {
+            status = value
+            NSLog("Für Elise: Dock — \(value)")
+        }
+    }
+
+    private static func rawFrame(pid: pid_t, primaryHeight: CGFloat) -> CGRect? {
+        if pid != cachedPid || cachedApp == nil {
+            cachedPid = pid
+            cachedApp = AXUIElementCreateApplication(pid)
+            if let cachedApp { AXUIElementSetMessagingTimeout(cachedApp, 0.05) }
         }
         guard let app = cachedApp else { return nil }
 
@@ -68,7 +65,7 @@ enum DockTracker {
         AXValueGetValue(sizeRef as! AXValue, .cgSize, &s)
         // swiftlint:enable force_cast
         guard s.width > s.height, s.width > 40, s.height > 10 else { return nil }
-        return CGRect(x: p.x, y: primary.frame.height - p.y - s.height, width: s.width, height: s.height)
+        return CGRect(x: p.x, y: primaryHeight - p.y - s.height, width: s.width, height: s.height)
     }
 
     private static func role(of e: AXUIElement) -> String? {

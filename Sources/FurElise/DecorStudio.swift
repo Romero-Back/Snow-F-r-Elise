@@ -158,6 +158,7 @@ struct PlacedDecor: Codable, Equatable {
     var pairID: UUID?
     var lit: Bool?
     var anchor: DecorAnchor?
+    var behindWindows: Bool?
     var scale: CGFloat?
     var style: DecorStyle?
     // The first hook is the placement point, the second moves with its window.
@@ -165,14 +166,24 @@ struct PlacedDecor: Codable, Equatable {
     var wavelength: CGFloat?
     var vector: CGPoint { span ?? CGPoint(x: 240, y: 0) }
     var appearance: DecorStyle { style ?? .classic }
+    var isBehindWindows: Bool { behindWindows ?? false }
 
-    func position(in wins: [WinInfo]) -> CGPoint? {
-        guard let anchor, anchor.windowID == -2 || anchor.session == DecorStore.shared.session else { return CGPoint(x: x, y: y) }
+    func renderRegion(at point: CGPoint) -> CGRect {
+        let scale = displayScale
+        if kind.isGarland {
+            return CGRect(x: min(point.x, point.x + vector.x), y: min(point.y, point.y + vector.y),
+                          width: abs(vector.x) + 1, height: abs(vector.y) + 1).insetBy(dx: -72 * scale, dy: -72 * scale)
+        }
+        return CGRect(x: point.x - 110 * scale, y: point.y - 110 * scale, width: 220 * scale, height: 220 * scale)
+    }
+
+    func position(in wins: [WinInfo], hideWhenCovered: Bool = true) -> CGPoint? {
+        guard !isBehindWindows, let anchor, anchor.windowID == -2 || anchor.session == DecorStore.shared.session else { return CGPoint(x: x, y: y) }
         guard let index = wins.firstIndex(where: { $0.id == anchor.windowID }) else { return nil }
         let frame = wins[index].frame
         let p = CGPoint(x: frame.minX + min(anchor.xFromLeft, frame.width),
                         y: frame.maxY - min(anchor.yFromTop, frame.height))
-        return wins[..<index].contains { $0.frame.contains(p) } ? nil : p
+        return hideWhenCovered && wins[..<index].contains { $0.frame.contains(p) } ? nil : p
     }
     var displayScale: CGFloat { max(0.35, min(2.5, scale ?? 1)) }
 }
@@ -223,7 +234,9 @@ final class DecorStore {
         }
     }
 
-    @discardableResult func place(_ kind: DecorKind, style: DecorStyle, id: UUID?, pictureID: UUID? = nil, at point: CGPoint, window: WinInfo?) -> UUID? {
+    @discardableResult func place(_ kind: DecorKind, style: DecorStyle, id: UUID?, pictureID: UUID? = nil,
+                                  at point: CGPoint, window: WinInfo?, behindWindows: Bool = false) -> UUID? {
+        let window = behindWindows ? nil : window
         let anchor = window.map {
             DecorAnchor(windowID: $0.id, xFromLeft: point.x - $0.frame.minX,
                         yFromTop: $0.frame.maxY - point.y, session: session)
@@ -247,13 +260,36 @@ final class DecorStore {
                 let partnerAnchor = window.map { DecorAnchor(windowID: $0.id, xFromLeft: point.x + dx - $0.frame.minX,
                                                               yFromTop: $0.frame.maxY - point.y, session: session) }
                 items.append(PlacedDecor(id: UUID(), kind: kind, x: point.x + dx, y: point.y,
-                                         pairID: pair, anchor: partnerAnchor, style: style))
+                                         pairID: pair, anchor: partnerAnchor, behindWindows: behindWindows, style: style))
             }
-            items.append(PlacedDecor(id: result, kind: kind, x: point.x, y: point.y, pictureID: pictureID, pairID: pair, anchor: anchor, style: style, span: initialSpan))
+            items.append(PlacedDecor(id: result, kind: kind, x: point.x, y: point.y, pictureID: pictureID, pairID: pair, anchor: anchor, behindWindows: behindWindows, style: style, span: initialSpan))
         }
         save()
         return result
     }
+
+    func setBehindWindows(_ id: UUID, enabled: Bool, wins: [WinInfo]) {
+        guard let i = items.firstIndex(where: { $0.id == id }), items[i].isBehindWindows != enabled else { return }
+        if let point = items[i].position(in: wins, hideWhenCovered: false) {
+            items[i].x = point.x
+            items[i].y = point.y
+        }
+        items[i].behindWindows = enabled
+        items[i].anchor = nil
+        save()
+    }
+
+    @discardableResult
+    func moveOnDesktop(_ id: UUID, to point: CGPoint) -> Bool {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
+        items[i].x = point.x
+        items[i].y = point.y
+        items[i].anchor = nil
+        revision += 1
+        return true
+    }
+
+    func finishDesktopMove() { save() }
 
     func restyle(_ id: UUID, to style: DecorStyle) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
@@ -329,6 +365,10 @@ final class DecorStudio {
     }
 
     private var attachToWindow = false
+    private var placeBehindWindows = false
+    private var selectedBehindWindows: Bool {
+        DecorStore.shared.items.first { $0.id == selectedID }?.isBehindWindows ?? placeBehindWindows
+    }
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 864, height: 624),
                                 styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
     private let preview = NSPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -408,9 +448,18 @@ final class DecorStudio {
         collections.frame = NSRect(x: 24, y: 500, width: 440, height: 30)
         content.addSubview(collections)
 
+        let layers = NSSegmentedControl(labels: [tr("Перед окнами", "In front of windows"), tr("За окнами", "Behind windows")],
+                                        trackingMode: .selectOne, target: self, action: #selector(changeLayer(_:)))
+        layers.selectedSegment = selectedBehindWindows ? 1 : 0
+        layers.toolTip = tr("Слой выбранного украшения. На экране его можно перетащить с зажатым Control.",
+                            "Layer for the selected decoration. Hold Control to drag it on screen.")
+        layers.frame = NSRect(x: 512, y: 61, width: 312, height: 28)
+        content.addSubview(layers)
+
         let attach = NSButton(checkboxWithTitle: tr("Крепить к окну под курсором", "Attach to window under pointer"),
                               target: self, action: #selector(toggleAttachment(_:)))
-        attach.state = attachToWindow ? .on : .off
+        attach.isEnabled = !selectedBehindWindows
+        attach.state = attachToWindow && !selectedBehindWindows ? .on : .off
         attach.toolTip = tr("Отпусти над окном, чтобы украшение двигалось вместе с ним.",
                             "Drop onto a window to move the decoration with it.")
         attach.frame = NSRect(x: 512, y: 34, width: 312, height: 24)
@@ -472,7 +521,7 @@ final class DecorStudio {
         heading.font = WinterPalette.heading(21)
         heading.frame = NSRect(x: 512, y: 500, width: 326, height: 28)
         content.addSubview(heading)
-        let scroll = NSScrollView(frame: NSRect(x: 506, y: 75, width: 336, height: 413))
+        let scroll = NSScrollView(frame: NSRect(x: 506, y: 96, width: 336, height: 392))
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.drawsBackground = false
@@ -498,7 +547,9 @@ final class DecorStudio {
                 document.addSubview(spacing)
             }
             let tile = makeTile(item.kind, id: item.id, pictureID: item.pictureID, compact: true)
-            if item.anchor?.windowID == -2 {
+            if item.isBehindWindows {
+                tile.caption += tr("  ·  За окнами", "  ·  Behind windows")
+            } else if item.anchor?.windowID == -2 {
                 tile.caption += "  ·  Dock"
             } else if item.anchor?.session == DecorStore.shared.session {
                 tile.caption += tr("  ·  На окне", "  ·  On window")
@@ -538,6 +589,15 @@ final class DecorStudio {
         placedScroll = scroll
         content.addSubview(scroll)
         panel.contentView = content
+    }
+
+    func containsWindow(at point: CGPoint) -> Bool {
+        panel.isVisible && panel.frame.contains(point)
+    }
+
+    func updateAfterDesktopMove() {
+        if panel.isVisible { rebuild() }
+        refreshHandles()
     }
 
     func updateHandles(windows: [WinInfo], visibleScreens: [CGRect]) {
@@ -643,6 +703,14 @@ final class DecorStudio {
         rebuild()
     }
 
+    @objc private func changeLayer(_ sender: NSSegmentedControl) {
+        let behind = sender.selectedSegment == 1
+        if let id = selectedID { DecorStore.shared.setBehindWindows(id, enabled: behind, wins: windows) }
+        else { placeBehindWindows = behind }
+        rebuild()
+        refreshHandles()
+    }
+
     @objc private func toggleAttachment(_ sender: NSButton) {
         attachToWindow = sender.state == .on
     }
@@ -690,17 +758,19 @@ final class DecorStudio {
                   NSScreen.screens.contains(where: { $0.frame.contains(point) }) else { return }
             var drop = point
             var window: WinInfo?
-            let scale = DecorStore.shared.items.first { $0.id == id }?.displayScale ?? 1
-            if (kind == .tree || kind == .fireplace),
+            let existing = DecorStore.shared.items.first { $0.id == id }
+            let scale = existing?.displayScale ?? 1
+            let behindWindows = existing?.isBehindWindows ?? self.placeBehindWindows
+            if !behindWindows, (kind == .tree || kind == .fireplace),
                let dock = self.windows.first(where: { $0.id == -2 && $0.frame.insetBy(dx: 0, dy: -12).contains(point) }) {
                 drop.y = dock.frame.maxY + (kind == .tree ? 85 : 64) * scale
                 window = dock
-            } else if self.attachToWindow {
-                window = WindowTracker.fetch().first(where: { $0.frame.contains(point) })
+            } else if !behindWindows, self.attachToWindow {
+                window = self.windows.first { $0.id >= 0 && $0.frame.contains(point) }
             }
             self.selectedPicture = pictureID
             self.selectedKind = kind
-            self.selectedID = DecorStore.shared.place(kind, style: self.styles[kind] ?? .classic, id: id, pictureID: pictureID, at: drop, window: window)
+            self.selectedID = DecorStore.shared.place(kind, style: self.styles[kind] ?? .classic, id: id, pictureID: pictureID, at: drop, window: window, behindWindows: behindWindows)
             self.refreshHandles()
             self.rebuild()
         }
