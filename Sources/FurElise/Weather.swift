@@ -71,35 +71,52 @@ final class WeatherService {
     static let shared = WeatherService()
     private var timer: Timer?
     private var sub: AnyCancellable?
+    private var task: URLSessionDataTask?
 
     func start() {
-        sub = Settings.shared.$weatherCity.removeDuplicates().sink { [weak self] _ in
-            DispatchQueue.main.async { self?.refresh() }
+        guard sub == nil else { return }
+        sub = Settings.shared.$weatherCity.removeDuplicates().sink { [weak self] key in
+            // @Published emits before the property changes; capture the emitted key
+            // synchronously so A → B → A invalidates A even in one run loop.
+            self?.refresh(key: key)
         }
         timer = Timer.scheduledTimer(withTimeInterval: 15 * 60, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
-    func refresh() {
+    func refresh(key: String = Settings.shared.weatherCity) {
         let s = Settings.shared
-        guard let city = Cities.byId(s.weatherCity) else { s.weather = nil; return }
+        task?.cancel()
+        task = nil
+        let request = s.weatherState.begin(key)
+        guard let city = Cities.byId(key) else {
+            if !key.isEmpty { _ = s.weatherState.complete(request, value: nil) }
+            return
+        }
         var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         c.queryItems = [
             URLQueryItem(name: "latitude", value: String(city.lat)),
             URLQueryItem(name: "longitude", value: String(city.lon)),
             URLQueryItem(name: "current", value: "temperature_2m,weather_code,snowfall,wind_speed_10m,wind_direction_10m"),
         ]
-        URLSession.shared.dataTask(with: c.url!) { data, _, error in
-            guard let data, error == nil,
-                  let resp = try? JSONDecoder().decode(Response.self, from: data) else {
-                NSLog("Für Elise: погода не загрузилась: \(String(describing: error))")
-                return
+        var urlRequest = URLRequest(url: c.url!)
+        urlRequest.timeoutInterval = 15
+        task = URLSession.shared.dataTask(with: urlRequest) { data, response, error in
+            let now: WeatherNow?
+            if error == nil, let data, let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               let resp = try? JSONDecoder().decode(Response.self, from: data),
+               resp.current.temperature_2m.isFinite, abs(resp.current.temperature_2m) < 150 {
+                now = Self.interpret(resp.current, city: city)
+            } else {
+                now = nil
             }
-            let now = WeatherService.interpret(resp.current, city: city)
             DispatchQueue.main.async {
-                guard Settings.shared.weatherCity == city.id else { return }
-                Settings.shared.weather = now
+                let settings = Settings.shared
+                guard settings.weatherCity == city.id, settings.weatherState.request == request else { return }
+                _ = settings.weatherState.complete(request, value: now)
             }
-        }.resume()
+        }
+        task?.resume()
     }
 
     private struct Response: Decodable { let current: Current }

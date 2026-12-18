@@ -25,6 +25,7 @@ final class SnowScene: SKScene {
     private let ballLayer = SKNode()
     private let flakeLayer = SKNode()
     private let tractorLayer = SKNode()
+    weak var desktopDecor: HolidayDecor?
     let holidayDecor = HolidayDecor()
     private let icicles = IcicleLayer()
     private let fireworks = Fireworks()
@@ -227,31 +228,58 @@ final class SnowScene: SKScene {
     }
 
     private func stepWorkshop(_ dt: CGFloat, _ now: TimeInterval) {
-        if cursorMovedNow, let point = lastMouse, holidayDecor.nudgeTree(at: point, fromRight: mouseVel.dx < 0) {
-            puff(at: point, spread: 5)
-            Sound.shared.play(.crunch, gain: 0.45)
+        let exposed: (CGPoint) -> Bool = { point in
+            let global = CGPoint(x: point.x + self.screenFrame.minX, y: point.y + self.screenFrame.minY)
+            return self.screenFrame.contains(global) && !self.lastWins.contains { $0.frame.contains(global) }
         }
-        guard !holidayDecor.hearths.isEmpty else { return }
-        if now >= emberTime, let fire = holidayDecor.hearths.randomElement() {
-            emberTime = now + 0.11
-            addParticle(pos: CGPoint(x: fire.midX + .random(in: -8...8), y: fire.minY + fire.height * 0.22),
-                        vel: CGVector(dx: .random(in: -10...10), dy: .random(in: 35...65)),
-                        size: 2, volume: 0, ballistic: false, life: 0.65, tint: .systemOrange)
+        if cursorMovedNow, let point = lastMouse {
+            let fromRight = mouseVel.dx < 0
+            if holidayDecor.nudgeTree(at: point, fromRight: fromRight) {
+                puff(at: point, spread: 5)
+                Sound.shared.play(.crunch, gain: 0.45)
+            } else if exposed(point), desktopDecor?.nudgeTree(at: point, fromRight: fromRight) == true {
+                // Tree and sparks stay behind windows; do not emit foreground particles for them.
+                Sound.shared.play(.crunch, gain: 0.45)
+            }
+        }
+        let front = holidayDecor.hearths
+        let back = desktopDecor?.hearths.filter { exposed(CGPoint(x: $0.midX, y: $0.midY)) } ?? []
+        guard !front.isEmpty || !back.isEmpty else { return }
+        if now >= emberTime {
+            emberTime = now + (constrainedPower ? 0.28 : 0.14)
+            let choice = Int.random(in: 0..<(front.count + back.count))
+            if choice < front.count {
+                let fire = front[choice]
+                addParticle(pos: CGPoint(x: fire.midX + .random(in: -8...8), y: fire.minY + fire.height * 0.22),
+                            vel: CGVector(dx: .random(in: -10...10), dy: .random(in: 35...65)),
+                            size: 2, volume: 0, ballistic: false, life: 0.65, tint: .systemOrange)
+            } else {
+                desktopDecor?.emitEmber(at: back[choice - front.count])
+            }
         }
         if now >= crackleTime {
             crackleTime = now + .random(in: 2...5)
             Sound.shared.play(.crackle, gain: 0.45)
         }
-        for fire in holidayDecor.hearths {
+        for fire in front {
             for ledge in ledges.values where abs(ledge.y - fire.minY) < 32 {
-                let first = max(0, Int((fire.minX - ledge.x0) / colW))
-                let last = min(ledge.n - 1, Int((fire.maxX - ledge.x0) / colW))
-                guard first <= last else { continue }
-                for i in first...last where ledge.h[i] > 0 {
-                    ledge.h[i] = max(0, ledge.h[i] - 3 * dt)
-                    ledge.dirty = true
-                }
+                warmSnow(on: ledge, beside: fire, dt: dt, visibleOnly: false)
             }
+        }
+        if let ground = ledges[-1] {
+            for fire in back where abs(ground.y - fire.minY) < 32 {
+                warmSnow(on: ground, beside: fire, dt: dt, visibleOnly: true)
+            }
+        }
+    }
+
+    private func warmSnow(on ledge: Ledge, beside fire: CGRect, dt: CGFloat, visibleOnly: Bool) {
+        let first = max(0, Int((fire.minX - ledge.x0) / colW))
+        let last = min(ledge.n - 1, Int((fire.maxX - ledge.x0) / colW))
+        guard first <= last else { return }
+        for i in first...last where ledge.h[i] > 0 && (!visibleOnly || ledge.visible[i]) {
+            ledge.h[i] = max(0, ledge.h[i] - 3 * dt)
+            ledge.dirty = true
         }
     }
 

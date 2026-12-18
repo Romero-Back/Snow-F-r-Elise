@@ -23,7 +23,7 @@ enum DecorArtwork {
         let frame: Int
         var pictureID: UUID? = nil
     }
-    private static var images = [Key: NSImage]()
+    private static let images = RenderCache<Key, NSImage>(budget: 32 * 1024 * 1024, maxEntries: 128)
     private static let context = CIContext(options: [.cacheIntermediates: false])
     private static let renderer = SKView(frame: CGRect(x: 0, y: 0, width: 256, height: 256))
     private static let tree = ChristmasTree(height: 175, lights: .multicolor, gifts: true)
@@ -95,7 +95,8 @@ enum DecorArtwork {
             guard let output = context.createCGImage(masked, from: source.extent) else { return original }
             result = NSImage(cgImage: output, size: original.size)
         }
-        images[key] = result
+        let pixels = result.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
+        images.put(result, for: key, cost: 4 * max(pixels, Int(result.size.width * result.size.height)))
         return result
     }
 }

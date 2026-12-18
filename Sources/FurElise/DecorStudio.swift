@@ -195,10 +195,22 @@ struct DecorAnchor: Codable, Equatable {
     let session: UUID
 }
 
+struct SavedDecorScene: Codable {
+    let name: String
+    let items: [PlacedDecor]
+}
+
 final class DecorStore {
     static let shared = DecorStore()
     private let key = "placedHolidayDecor"
-    private(set) var items: [PlacedDecor] = []
+    private let arrangementKey = "holidayDecorArrangementV2"
+    private var arrangement = SceneArrangement<PlacedDecor>(active: [])
+    private(set) var items: [PlacedDecor] {
+        get { arrangement.active }
+        set { arrangement.active = newValue }
+        _modify { yield &arrangement.active }
+    }
+    var canUndoSceneRestore: Bool { arrangement.canUndo }
     private(set) var revision = 0
     let session = UUID()
 
@@ -213,7 +225,12 @@ final class DecorStore {
     }
 
     func restore(_ scene: SavedDecorScene) {
-        items = scene.items
+        arrangement.restore(scene.items)
+        save()
+    }
+
+    func undoSceneRestore() {
+        guard arrangement.undo() else { return }
         save()
     }
 
@@ -228,8 +245,11 @@ final class DecorStore {
         if let data = UserDefaults.standard.data(forKey: sceneKey) {
             scenes = (try? JSONDecoder().decode([SavedDecorScene].self, from: data)) ?? []
         }
-        if let data = UserDefaults.standard.data(forKey: key),
-           let saved = try? JSONDecoder().decode([PlacedDecor].self, from: data) {
+        if let data = UserDefaults.standard.data(forKey: arrangementKey),
+           let stored = try? JSONDecoder().decode(SceneArrangement<PlacedDecor>.self, from: data) {
+            arrangement = stored
+        } else if let data = UserDefaults.standard.data(forKey: key),
+                  let saved = try? JSONDecoder().decode([PlacedDecor].self, from: data) {
             items = saved
         }
     }
@@ -280,11 +300,20 @@ final class DecorStore {
     }
 
     @discardableResult
-    func moveOnDesktop(_ id: UUID, to point: CGPoint) -> Bool {
+    func moveOnDesktop(_ id: UUID, to point: CGPoint, wins: [WinInfo], detach: Bool) -> Bool {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return false }
         items[i].x = point.x
         items[i].y = point.y
-        items[i].anchor = nil
+        if detach {
+            items[i].anchor = nil
+        } else if let anchor = items[i].anchor,
+                  anchor.session == session || anchor.windowID == -2,
+                  let frame = wins.first(where: { $0.id == anchor.windowID })?.frame {
+            let offset = DesktopMove.anchorOffset(at: point, in: frame)
+            items[i].x = frame.minX + offset.x
+            items[i].y = frame.maxY - offset.y
+            items[i].anchor = DecorAnchor(windowID: anchor.windowID, xFromLeft: offset.x, yFromTop: offset.y, session: session)
+        }
         revision += 1
         return true
     }
@@ -341,7 +370,12 @@ final class DecorStore {
 
     private func save() {
         revision += 1
-        UserDefaults.standard.set(try? JSONEncoder().encode(items), forKey: key)
+        if let data = try? JSONEncoder().encode(arrangement) {
+            UserDefaults.standard.set(data, forKey: arrangementKey)
+        }
+        if let legacy = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(legacy, forKey: key)
+        }
     }
 }
 
@@ -351,6 +385,8 @@ final class DecorStudio {
     }
 
     private var collection = Collection.winterEvening
+    private var pendingPictureImports = 0
+    private var failedPictureImports: [String] = []
     private weak var placedScroll: NSScrollView?
     private weak var catalogScroll: NSScrollView?
     private var selectedKind = DecorKind.eveningLamp
@@ -428,7 +464,9 @@ final class DecorStudio {
         instructions.frame = NSRect(x: 26, y: 549, width: 430, height: 18)
         content.addSubview(instructions)
 
-        let add = NSButton(title: tr("Импорт PNG или JPEG…", "Import PNG or JPEG…"), target: self, action: #selector(choosePictures))
+        let addTitle = pendingPictureImports == 0 ? tr("Импорт PNG или JPEG…", "Import PNG or JPEG…")
+            : tr("Импорт: ", "Importing: ") + String(pendingPictureImports)
+        let add = NSButton(title: addTitle, target: self, action: #selector(choosePictures))
         add.frame = NSRect(x: 484, y: 571, width: 186, height: 30)
         content.addSubview(add)
         let scenes = NSPopUpButton(frame: NSRect(x: 677, y: 571, width: 161, height: 30), pullsDown: true)
@@ -436,6 +474,11 @@ final class DecorStudio {
         scenes.addItem(withTitle: tr("Сохранить текущую сцену…", "Save current scene…"))
         scenes.lastItem?.target = self
         scenes.lastItem?.action = #selector(saveScene)
+        if DecorStore.shared.canUndoSceneRestore {
+            let undo = NSMenuItem(title: tr("Отменить загрузку сцены", "Undo scene load"), action: #selector(undoSceneRestore), keyEquivalent: "")
+            undo.target = self
+            scenes.menu?.addItem(undo)
+        }
         for scene in DecorStore.shared.scenes {
             scenes.menu?.addItem(withTitle: scene.name, action: #selector(loadScene(_:)), keyEquivalent: "").target = self
         }
@@ -451,8 +494,8 @@ final class DecorStudio {
         let layers = NSSegmentedControl(labels: [tr("Перед окнами", "In front of windows"), tr("За окнами", "Behind windows")],
                                         trackingMode: .selectOne, target: self, action: #selector(changeLayer(_:)))
         layers.selectedSegment = selectedBehindWindows ? 1 : 0
-        layers.toolTip = tr("Слой выбранного украшения. На экране его можно перетащить с зажатым Control.",
-                            "Layer for the selected decoration. Hold Control to drag it on screen.")
+        layers.toolTip = tr("Control — переместить. Control+Option — переместить и снять привязку.",
+                            "Control to move; Control+Option to move and detach.")
         layers.frame = NSRect(x: 512, y: 61, width: 312, height: 28)
         content.addSubview(layers)
 
@@ -648,25 +691,29 @@ final class DecorStudio {
     }
 
     private func importPictures(_ urls: [URL]) {
-        var failed: [String] = []
-        for url in urls {
-            do { try DecorLibrary.shared.add(url) }
-            catch { failed.append(url.lastPathComponent) }
-        }
-        if failed.count < urls.count {
-            collection = .pictures
-            selectedKind = .picture
-            selectedPicture = DecorLibrary.shared.pictures.first?.id
-            selectedID = nil
-            refreshHandles()
-            catalogScroll = nil
-        }
+        guard !urls.isEmpty else { return }
+        pendingPictureImports += urls.count
         rebuild()
-        if !failed.isEmpty {
-            let alert = NSAlert()
-            alert.messageText = tr("Не удалось импортировать картинку", "Could not import picture")
-            alert.informativeText = failed.joined(separator: ", ") + " (PNG, JPEG)"
-            alert.beginSheetModal(for: panel)
+        DecorLibrary.shared.importBatch(urls) { [weak self] result in
+            guard let self else { return }
+            self.pendingPictureImports -= urls.count
+            self.failedPictureImports.append(contentsOf: result.failed)
+            // Do not change the selected placement while the user is editing it.
+            if let newest = result.imported.last, self.selectedID == nil {
+                self.collection = .pictures
+                self.selectedKind = .picture
+                self.selectedPicture = newest.id
+                self.catalogScroll = nil
+            }
+            self.rebuild()
+            if self.pendingPictureImports == 0, !self.failedPictureImports.isEmpty {
+                let failures = self.failedPictureImports
+                self.failedPictureImports.removeAll()
+                let alert = NSAlert()
+                alert.messageText = tr("Не удалось импортировать файлов: ", "Files not imported: ") + String(failures.count)
+                alert.informativeText = failures.prefix(8).joined(separator: ", ") + " (PNG, JPEG)"
+                alert.beginSheetModal(for: self.panel)
+            }
         }
     }
 
@@ -691,6 +738,13 @@ final class DecorStudio {
     @objc private func loadScene(_ sender: NSMenuItem) {
         guard let scene = DecorStore.shared.scenes.first(where: { $0.name == sender.title }) else { return }
         DecorStore.shared.restore(scene)
+        selectedID = nil
+        rebuild()
+        refreshHandles()
+    }
+
+    @objc private func undoSceneRestore() {
+        DecorStore.shared.undoSceneRestore()
         selectedID = nil
         rebuild()
         refreshHandles()

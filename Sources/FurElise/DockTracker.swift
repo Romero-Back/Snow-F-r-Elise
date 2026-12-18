@@ -10,7 +10,7 @@ enum DockTracker {
     static var hasAccess: Bool { AXIsProcessTrusted() }
 
     enum Status: Equatable {
-        case noAccess, notFound, hidden, ok(CGRect)
+        case noAccess, notFound, hidden, unsupportedSide, ok(CGRect)
     }
     /// Последнее состояние — для строки в меню и журнала.
     private(set) static var status: Status = .noAccess
@@ -29,10 +29,11 @@ enum DockTracker {
         guard let pid, let primary = screens.first, let f = rawFrame(pid: pid, primaryHeight: primary.height) else {
             return (.notFound, nil)
         }
-        guard f.maxY > primary.minY + 5 || screens.contains(where: { $0.intersects(f) }) else {
-            return (.hidden, nil)
+        switch classifyDock(f, screens: screens) {
+        case .hidden: return (.hidden, nil)
+        case .unsupportedSide: return (.unsupportedSide, nil)
+        case .bottom: return (.ok(f), f)
         }
-        return (.ok(f), f)
     }
 
     static func publish(_ value: Status) {
@@ -60,11 +61,11 @@ enum DockTracker {
               AXUIElementCopyAttributeValue(list, kAXSizeAttribute as CFString, &sizeRef) == .success,
               let posRef, let sizeRef else { return nil }
         var p = CGPoint.zero, s = CGSize.zero
-        // swiftlint:disable force_cast
-        AXValueGetValue(posRef as! AXValue, .cgPoint, &p)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &s)
-        // swiftlint:enable force_cast
-        guard s.width > s.height, s.width > 40, s.height > 10 else { return nil }
+        guard CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(sizeRef) == AXValueGetTypeID(),
+              AXValueGetValue(posRef as! AXValue, .cgPoint, &p),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &s),
+              p.x.isFinite, p.y.isFinite, s.width.isFinite, s.height.isFinite,
+              min(s.width, s.height) > 1, max(s.width, s.height) > 10 else { return nil }
         return CGRect(x: p.x, y: primaryHeight - p.y - s.height, width: s.width, height: s.height)
     }
 

@@ -19,7 +19,7 @@ final class DesktopDecor {
         view = LowResSKView(frame: CGRect(origin: .zero, size: frame.size))
         view.allowsTransparency = true
         view.ignoresSiblingOrder = true
-        view.preferredFramesPerSecond = 30
+        view.preferredFramesPerSecond = 24
         window.contentView = view
         window.setFrame(frame, display: false)
         view.presentScene(DesktopDecorScene(frame: frame, renderer: renderer))
@@ -41,6 +41,7 @@ final class DesktopDecor {
 private final class DesktopDecorScene: SKScene {
     private let screenFrame: CGRect
     private let renderer: HolidayDecor
+    private var nextPowerCheck: TimeInterval = 0
 
     init(frame: CGRect, renderer: HolidayDecor) {
         self.screenFrame = frame
@@ -54,6 +55,13 @@ private final class DesktopDecorScene: SKScene {
     required init?(coder: NSCoder) { nil }
 
     override func update(_ currentTime: TimeInterval) {
+        if currentTime >= nextPowerCheck {
+            nextPowerCheck = currentTime + 1
+            let power = ProcessInfo.processInfo
+            let limited = power.isLowPowerModeEnabled || [.serious, .critical].contains(power.thermalState)
+            let fps = limited ? 12 : 24
+            if view?.preferredFramesPerSecond != fps { view?.preferredFramesPerSecond = fps }
+        }
         renderer.update(t: currentTime, screen: screenFrame, wins: [])
     }
 }
@@ -68,12 +76,14 @@ final class DesktopDecorDrag: NSView {
 
     private struct Drag {
         let target: Target
-        let start: CGPoint
+        let move: DesktopMove
+        let detach: Bool
         var moved = false
     }
 
     var targetAt: ((CGPoint) -> Target?)?
     var didMove: (() -> Void)?
+    var windows: (() -> [WinInfo])?
     private var drag: Drag?
     private let capture = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                   backing: .buffered, defer: false)
@@ -101,7 +111,12 @@ final class DesktopDecorDrag: NSView {
             hide()
             return
         }
-        if capture.frame != target.frame { capture.setFrame(target.frame, display: true) }
+        // Minimize the area that can intercept a departing cursor or Control-click.
+        let point = NSEvent.mouseLocation
+        let vicinity = CGRect(x: point.x - 6, y: point.y - 6, width: 12, height: 12)
+        let frame = vicinity.intersection(target.frame)
+        guard !frame.isNull, !frame.isEmpty else { hide(); return }
+        if capture.frame != frame { capture.setFrame(frame, display: true) }
         if !capture.isVisible { capture.orderFrontRegardless() }
     }
 
@@ -133,15 +148,15 @@ final class DesktopDecorDrag: NSView {
         guard event.modifierFlags.contains(.control) else { return }
         let point = screenPoint(for: event)
         if let target = targetAt?(point) {
-            drag = Drag(target: target, start: point)
+            drag = Drag(target: target, move: DesktopMove(origin: target.origin, start: point),
+                        detach: event.modifierFlags.contains(.option))
         }
     }
 
     private func moveDrag(to point: CGPoint) {
-        guard var drag, point != drag.start || drag.moved else { return }
-        let origin = CGPoint(x: drag.target.origin.x + point.x - drag.start.x,
-                             y: drag.target.origin.y + point.y - drag.start.y)
-        if DecorStore.shared.moveOnDesktop(drag.target.id, to: origin) {
+        guard var drag, point != drag.move.start || drag.moved else { return }
+        if DecorStore.shared.moveOnDesktop(drag.target.id, to: drag.move.destination(for: point),
+                                          wins: windows?() ?? [], detach: drag.detach) {
             drag.moved = true
             self.drag = drag
         } else {
@@ -150,7 +165,7 @@ final class DesktopDecorDrag: NSView {
     }
 
     private func endDrag(at point: CGPoint) {
-        if drag?.moved == true { moveDrag(to: point) }
+        moveDrag(to: point)
         finishMove()
         hide()
     }

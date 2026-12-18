@@ -2,7 +2,7 @@ import SwiftUI
 
 /// То, что панель показывает, но что не хранится в настройках.
 final class PanelState: ObservableObject {
-    enum DockAction { case none, grant, relaunch }
+    enum DockAction { case none, grant }
     @Published var giftCode = ""
     @Published var giftCodeError = false
     @Published var dockText = ""
@@ -177,7 +177,22 @@ struct PanelView: View {
     }
 
     @ViewBuilder private var weatherInfo: some View {
-        if let w = s.weather, w.city.id == s.weatherCity {
+        if s.weatherState.hasError(for: s.weatherCity) {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(tr("Погода недоступна, действуют ручные настройки", "Weather unavailable; using manual settings"),
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                if let stale = s.weatherState.stale(for: s.weatherCity) {
+                    Text(tr("Последние данные: ", "Last observation: ") + stale.summary)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if s.weatherState.isPending(for: s.weatherCity) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(tr("Повторить", "Retry")) { WeatherService.shared.refresh() }
+                }
+            }
+        } else if let w = s.activeWeather {
             VStack(alignment: .leading, spacing: 3) {
                 Label(w.summary, systemImage: w.snow == nil ? "cloud" : "cloud.snow")
                     .font(.callout)
@@ -446,7 +461,6 @@ struct PanelView: View {
                 Spacer()
                 switch state.dockAction {
                 case .grant: Button(tr("Дать доступ", "Grant access"), action: actions.dockAction).controlSize(.small)
-                case .relaunch: Button(tr("Перезапустить", "Relaunch"), action: actions.dockAction).controlSize(.small)
                 case .none: EmptyView()
                 }
             }

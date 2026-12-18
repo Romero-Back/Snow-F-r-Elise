@@ -10,7 +10,7 @@ final class HolidayDecor {
     private var sprites: [UUID: SKSpriteNode] = [:]
     private var houses: [(PlacedDecor, CGRect)] = []
     private var gifts: [CGRect] = []
-    private static var textures: [DecorArtwork.Key: SKTexture] = [:]
+    private static let textures = RenderCache<DecorArtwork.Key, SKTexture>(budget: 40 * 1024 * 1024, maxEntries: 128)
     private(set) var hearths: [CGRect] = []
     private var trees: [SKSpriteNode] = []
     private var appearances: [UUID: DecorStyle] = [:]
@@ -52,7 +52,7 @@ final class HolidayDecor {
         if let texture = textures[key] { return texture }
         let texture = SKTexture(image: DecorArtwork.image(kind, style, frame: frame, pictureID: pictureID))
         texture.filteringMode = style == .pixel ? .nearest : .linear
-        textures[key] = texture
+        textures.put(texture, for: key, cost: 4 * Int(texture.size().width * texture.size().height))
         return texture
     }
 
@@ -142,8 +142,9 @@ final class HolidayDecor {
                 } else if item.lit != true { light?.removeFromParent() }
             }
             if item.kind.isGift { gifts.append(sprite.frame.insetBy(dx: 6 * scale, dy: 6 * scale)) }
-            if item.kind == .fireplace {
-                hearths.append(sprite.frame.insetBy(dx: 25 * scale, dy: 20 * scale))
+            if item.kind == .fireplace, screen.contains(point) {
+                let box = sprite.frame.insetBy(dx: 25 * scale, dy: 20 * scale)
+                if !box.isEmpty { hearths.append(box) }
             }
             if item.kind == .tree {
                 trees.append(sprite)
@@ -159,9 +160,16 @@ final class HolidayDecor {
         let local = CGPoint(x: point.x - screen.minX, y: point.y - screen.minY)
         for id in hitOrder.reversed() {
             guard let sprite = sprites[id], let origin = positions[id] else { continue }
-            let bounds = sprite.calculateAccumulatedFrame()
-            if bounds.contains(local) {
-                return (id, origin, bounds.offsetBy(dx: screen.minX, dy: screen.minY))
+            // Work in sprite coordinates so a slanted garland doesn't capture
+            // the entire rectangular box (including empty desktop corners).
+            let inside = sprite.convert(local, from: placements)
+            let segments = sprite.children.prefix(while: { $0 is SKSpriteNode }).count + 1
+            let footprint = CGRect(x: -sprite.anchorPoint.x * sprite.size.width,
+                                   y: -sprite.anchorPoint.y * sprite.size.height,
+                                   width: sprite.size.width * CGFloat(segments), height: sprite.size.height)
+            if footprint.contains(inside) {
+                let capture = CGRect(x: point.x - 6, y: point.y - 6, width: 12, height: 12)
+                return (id, origin, capture)
             }
         }
         return nil
@@ -173,6 +181,20 @@ final class HolidayDecor {
         tree.run(.sequence([.rotate(toAngle: angle, duration: 0.12), .rotate(toAngle: -angle/2, duration: 0.17),
                             .rotate(toAngle: 0, duration: 0.22)]), withKey: "sway")
         return true
+    }
+
+    func emitEmber(at fire: CGRect) {
+        let spark = SKShapeNode(circleOfRadius: 1.3)
+        spark.fillColor = .systemOrange
+        spark.strokeColor = .clear
+        spark.position = CGPoint(x: fire.midX + .random(in: -8...8), y: fire.minY + fire.height * 0.22)
+        spark.zPosition = 20
+        node.addChild(spark)
+        spark.run(.sequence([
+            .group([.moveBy(x: .random(in: -11...11), y: .random(in: 21...40), duration: 0.65),
+                    .fadeOut(withDuration: 0.65)]),
+            .removeFromParent()
+        ]))
     }
 
     private func emitHeart(from gift: CGRect) {

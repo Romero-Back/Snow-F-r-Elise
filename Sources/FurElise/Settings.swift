@@ -214,7 +214,7 @@ final class Settings: ObservableObject {
     @Published var language: String { didSet { d.set(language, forKey: "language") } }
 
     /// Последняя загруженная погода (не сохраняется).
-    @Published var weather: WeatherNow?
+    @Published var weatherState = SelectionRequestState<WeatherNow>()
 
     /// По умолчанию включены только снег, трактор и снеговики — украшения, звуки и прочее
     /// пользователь включает сам, чтобы при первом запуске экран не был занят всем сразу.
@@ -261,7 +261,7 @@ final class Settings: ObservableObject {
     }
 
     /// Погода выбранного города, если режим «как за окном» включён и она уже загружена.
-    var activeWeather: WeatherNow? { weatherCity.isEmpty ? nil : weather }
+    var activeWeather: WeatherNow? { weatherState.current(for: weatherCity) }
 
     /// Сила снегопада с учётом погоды. nil — снег сейчас не идёт.
     var effectiveIntensity: Intensity? {

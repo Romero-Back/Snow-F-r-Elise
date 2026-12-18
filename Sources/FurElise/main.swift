@@ -95,11 +95,13 @@ final class Overlay {
         }) {
             if background == nil {
                 background = DesktopDecor(frame: frame)
+                scene.desktopDecor = background?.renderer
                 syncPaused()
             }
         } else {
             background?.close()
             background = nil
+            scene.desktopDecor = nil
         }
     }
 
@@ -117,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var decorClickMonitor: Any?
     private lazy var desktopDrag: DesktopDecorDrag = {
         let drag = DesktopDecorDrag()
+        drag.windows = { [weak self] in self?.latestWindows ?? [] }
         drag.targetAt = { [weak self] point in self?.dragTarget(at: point) }
         drag.didMove = { [weak self] in self?.decorStudio.updateAfterDesktopMove() }
         return drag
@@ -335,7 +338,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // Include the area below the Dock while trimming its transparent top margin.
             let bottom = display.scene.screenFrame.minY
             let frame = CGRect(x: dock.minX, y: bottom, width: dock.width, height: dock.maxY - 6 - bottom)
-            wins.insert(WinInfo(id: -2, frame: frame), at: 0)
+            if frame.height > 0 { wins.insert(WinInfo(id: -2, frame: frame), at: 0) }
         }
         latestWindows = wins
         let visible = overlays.filter { !$0.away }
@@ -428,10 +431,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case (true, .hidden):
             panelState.dockText = tr("Снег на Dock: Dock скрыт", "Snow on Dock: Dock is hidden")
             panelState.dockAction = .none
+        case (true, .unsupportedSide):
+            panelState.dockText = tr("Снег поддерживается только на нижнем Dock", "Snow is available on the bottom Dock only")
+            panelState.dockAction = .none
         case (true, _):
-            // Доступ выдан, но API Dock ещё не отвечает — обычно помогает перезапуск.
-            panelState.dockText = tr("Снег на Dock: нужен перезапуск", "Snow on Dock: relaunch needed")
-            panelState.dockAction = .relaunch
+            panelState.dockText = tr("Снег на Dock: пока не удалось определить положение", "Snow on Dock: position unavailable")
+            panelState.dockAction = .none
         }
         panelState.launchAtLogin = SMAppService.mainApp.status == .enabled
     }
@@ -471,7 +476,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func dockAction() {
         switch panelState.dockAction {
         case .grant: DockTracker.requestAccess()
-        case .relaunch: relaunch()
         case .none: break
         }
     }
@@ -486,13 +490,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelState.launchAtLogin = svc.status == .enabled
     }
 
-    private func relaunch() {
-        let cfg = NSWorkspace.OpenConfiguration()
-        cfg.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: cfg) { _, _ in
-            DispatchQueue.main.async { NSApp.terminate(nil) }
-        }
-    }
 }
 
 let app = NSApplication.shared
